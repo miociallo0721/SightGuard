@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Canvas
@@ -34,6 +35,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -43,12 +47,13 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import org.sightguard.app.core.EventState
+import org.sightguard.app.core.RiskFrame
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 private data class FrameResult(val vision: VisionResult, val width: Int, val height: Int, val receivedAtMs: Long)
-private data class PendingSpeech(val token: Long, val epoch: Long, val stage: VisionStage, val presentation: PresentedAlert, val result: VisionResult, val requestKey: String)
+private data class PendingSpeech(val token: Long, val epoch: Long, val stage: VisionStage, val presentation: PresentedAlert, val result: VisionResult, val requestKey: String, val deadlineMs: Long)
 
 class MainActivity : ComponentActivity() {
     private lateinit var autoPolicy: AutoStartPolicy
@@ -87,7 +92,12 @@ class MainActivity : ComponentActivity() {
     @Volatile private var cameraTimestampClock = "UNKNOWN"
     private var spatialPanel by mutableStateOf(false)
     private var settingsPanel by mutableStateOf(false)
-    private val diagnostics=AwarenessDiagnostics()
+    private val diagnostics by lazy {
+        AwarenessDiagnostics(
+            semanticDefault = SegFormerModels.packaged(this, 384).sha256,
+            semanticFallback = SegFormerModels.packaged(this, 256).sha256,
+        )
+    }
     private val exportDocument=registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if(uri!=null) {
             val data=diagnostics.snapshot(sessionDiagnostics())
@@ -101,6 +111,12 @@ class MainActivity : ComponentActivity() {
     private var spaceView by mutableStateOf("原始画面")
     private var semanticLayer by mutableStateOf("All Semantics")
     private var layerAlpha by mutableFloatStateOf(.4f)
+    private var auxiliary by mutableStateOf(AuxiliaryHealth())
+    private var auxiliaryAnnounced = false
+    private var pendingHealthKey: String? = null
+    private var nextHealthAttemptMs = 0L
+    private var healthySinceMs: Long? = null
+    private var overviewUntilMs = 0L
     private var spatialStatus by mutableStateOf("空间模型关闭")
     private var environmentOverview by mutableStateOf("当前环境信息不足。")
     private var overviewSpeechNote by mutableStateOf("")
@@ -138,7 +154,7 @@ class MainActivity : ComponentActivity() {
     private var videoEpoch = 0L
     private var processedVideoEpoch = -1L
     private var startedAtMs = 0L
-    private var interrupted = false
+    private var interrupted by mutableStateOf(false)
     private val pendingSpeech = linkedMapOf<String, PendingSpeech>()
     private var speechSequence = 0L
     @Volatile private var generation = 0L
@@ -164,17 +180,32 @@ class MainActivity : ComponentActivity() {
     private val watchdog = object : Runnable {
         override fun run() {
             displayNow = SystemClock.elapsedRealtime()
-            if(running) { serviceEnvironment(); serviceLocalSpace() }
+            if (running) {
+                if (!videoMode && imuMonitor?.currentDeviceMotion()?.quality == MotionQuality.RAPID) {
+                    invalidateScene("rapid_motion", frame?.takeIf {
+                        displayNow - it.receivedAtMs in 0..environmentEngine.config.maxSourceAgeMs
+                    }?.vision?.risk?.frame)
+                    spatialStatus = "设备快速转动，空间快照暂停显示"
+                }
+                if (!videoMode || videoPlaying) auxiliary = auxiliary.expire(displayNow)
+                serviceEnvironment()
+                serviceLocalSpace()
+                serviceHealth(displayNow)
+            }
+            if (overviewUntilMs != 0L && displayNow >= overviewUntilMs) clearOverview()
             val snapshot = spatialSnapshot
             if (snapshot != null && !(videoMode && !videoPlaying && frame?.vision?.records?.frameIndex == snapshot.key.frameIndex) && SystemClock.elapsedRealtime() - snapshot.key.capturedAtMs > SpatialSessionAnalyzer.RESULT_TTL_MS) {
-                spatialSnapshot = null; environmentOverview = "当前环境信息不足。"
+                spatialSnapshot = null
             }
             if (running && !videoMode) {
-                if(imuMonitor?.currentDeviceMotion()?.quality==MotionQuality.RAPID) {
-                    spatialSnapshot=null; environmentOverview="当前环境信息不足。"; spatialStatus="UNKNOWN：设备快速转动，空间快照暂停显示；精确帧同步 $cameraTimestampClock"
-                }
                 val now = SystemClock.elapsedRealtime()
-                if (frame?.let { !ResultFreshness.isCurrent(it.receivedAtMs, now) } == true) { frame = null; fps = 0f; environmentOverview = "当前环境信息不足。" }
+                if (frame?.let { !ResultFreshness.isCurrent(it.receivedAtMs, now) } == true) {
+                    frame = null
+                    fps = 0f
+                    spatialSnapshot = null
+                    clearOverview()
+                    speech.cancelMatching("frame_expired", includeStarted = true, matches = SpeechRequestRules::dependsOnScene)
+                }
                 val gap = now - (lastValidAtMs.takeIf { it > 0 } ?: startedAtMs)
                 if (gap > (if (lastValidAtMs > 0) 3500 else 10000)) {
                     if (!interrupted) {
@@ -220,6 +251,11 @@ class MainActivity : ComponentActivity() {
         if(primaryReleasePending) { restartAfterRelease=true; status="正在释放旧会话，随后启动…"; return }
         val token = ++generation
         localSpace.reset(); speech.cancelLocalSpaceExcept(emptySet(),"session_changed"); localSpacePending=null; localSpaceStatus="局部空间：等待有效证据"; environmentEngine.reset(); semanticPending.clear(); environmentSpeechDeduplicator.reset(); lastRapidAtMs=-1L
+        auxiliary = AuxiliaryHealth(spatialEnabled, depthEnabled)
+        auxiliaryAnnounced = false
+        pendingHealthKey = null
+        nextHealthAttemptMs = 0L
+        healthySinceMs = null
         running = true; active = true; frame = null; videoBitmap = null; fps = 0f; latencyMs = 0; lastValidAtMs = 0
         interrupted = false; pendingSpeech.clear(); startedAtMs = SystemClock.elapsedRealtime(); videoRateStart = 0; videoRateFrames = 0
         status = if(baselineDetector) "正在加载本地 YOLO26n…" else "正在加载本地 YOLOE…"; inputStatus = if (videoMode) "读取本地视频" else "等待后置摄像头"
@@ -281,7 +317,7 @@ class MainActivity : ComponentActivity() {
                         val bitmap = uprightBitmap(image); val width = bitmap.width; val height = bitmap.height
                         val result = try {
                             vision.process(bitmap, timestamp, "monotonic").also { v ->
-                                spatialSession?.offer(bitmap, SpatialFrameKey(token, 0, v.records.frameIndex, v.records.timestampMs, width, height, capturedAt, sensor, cameraTimestampClock, image.imageInfo.rotationDegrees), v.raw)
+                                spatialSession?.offer(bitmap, SpatialFrameKey(token, 0, v.records.frameIndex, v.records.timestampMs, width, height, capturedAt, sensor, cameraTimestampClock, image.imageInfo.rotationDegrees), v.raw, risk = v.risk.frame)
                             }
                         } finally { bitmap.recycle() }
                         val completedAt = SystemClock.elapsedRealtime(); val latency = completedAt - receivedAt
@@ -323,7 +359,7 @@ class MainActivity : ComponentActivity() {
                 if (processedVideoEpoch != epoch) { vision.reset(); processedVideoEpoch = epoch }
                 val video = source.frameAt(position); decoded = video.bitmap
                 val result = vision.process(video.bitmap, video.timestampMs, "fps_fallback")
-                spatialSession?.offer(video.bitmap, SpatialFrameKey(token, epoch, result.records.frameIndex, result.records.timestampMs, video.bitmap.width, video.bitmap.height, receivedAt), result.raw)
+                spatialSession?.offer(video.bitmap, SpatialFrameKey(token, epoch, result.records.frameIndex, result.records.timestampMs, video.bitmap.width, video.bitmap.height, receivedAt), result.raw, risk = result.risk.frame)
                 val completedAt = SystemClock.elapsedRealtime(); val latency = completedAt - receivedAt
                 val image = decoded; decoded = null
                 handler.post {
@@ -350,42 +386,73 @@ class MainActivity : ComponentActivity() {
     }
     private fun publish(result: VisionResult, width: Int, height: Int, receivedAt: Long, latency: Long, rate: Float, vision: VisionStage, token: Long, epoch: Long) {
         if(result.records.frameIndex%30==0) diagnostics.record("performance",JSONObject().put("source",if(videoMode) "video" else "camera").put("fps",rate).put("frame_latency_ms",latency).put("yolo_ms",result.detectionLatencyMs).put("pss_kb",android.os.Debug.getPss()))
-        frame = FrameResult(result, width, height, receivedAt); lastValidAtMs = SystemClock.elapsedRealtime(); latencyMs = latency; fps = rate
+        frame = FrameResult(result, width, height, receivedAt); lastValidAtMs = receivedAt; latencyMs = latency; fps = rate
         if(result.records.frameIndex % 10 == 0) Log.i("SG_RISK", "frame=${result.records.frameIndex} raw=${result.raw.size} eligible=${result.relevance.count{it.eligible}} contextual=${result.relevance.count{it.category==RelevanceCategory.CONTEXTUAL}} quality=${result.risk.frame.perception.status} levels=${result.risk.frame.events.filter{it.observedNow}.map{it.assessment?.level}}")
         status = if (videoMode && !videoPlaying) "视频已暂停" else "感知运行中"
-        if (interrupted) { speech.offer("感知已恢复", true, "recovered-$token", SystemClock.elapsedRealtime() + 2000); interrupted = false }
-        if (!speech.isReady || muted || (videoMode && !videoPlaying)) return
         val now = SystemClock.elapsedRealtime()
+        if (interrupted) {
+            interrupted = false
+            speech.cancelMatching("camera_resumed", includeStarted = true) { it == "watchdog-$token" }
+            if (result.risk.frame.perception.status == "available" && !auxiliary.limited && !auxiliary.waiting) {
+                speech.offer("感知已恢复", false, "status-recovered-$token", now + 2000)
+            }
+        }
+        if (!speech.isReady || muted || (videoMode && !videoPlaying)) return
+        val rapid = !videoMode && imuMonitor?.currentDeviceMotion()?.quality == MotionQuality.RAPID
+        if (rapid) invalidateScene("rapid_motion", result.risk.frame.takeIf {
+            now - receivedAt in 0..environmentEngine.config.maxSourceAgeMs
+        })
+        val playing = speech.playingEventId
+        val obsolete = pendingSpeech.values.filter {
+            val started = it.requestKey == playing
+            (!started && now >= it.deadlineMs) || it.token != token || it.epoch != epoch || it.stage !== vision ||
+                !vision.presenter.stillSupported(it.presentation, it.result.risk.frame, result.risk.frame, playing = started)
+        }.mapTo(mutableSetOf()) { it.requestKey }
+        if (obsolete.isNotEmpty()) pendingSpeech.keys.removeAll(speech.cancelMatching("target_changed", includeStarted = true) { it in obsolete })
         val waitingEvents = pendingSpeech.values.flatMap { (it.presentation.merged + it.presentation.alert).map { a -> a.eventId } }.toSet()
-        val proposal = vision.presenter.choose(result.risk.copy(alerts = result.risk.alerts.filter { it.eventId !in waitingEvents }), now) ?: return
+        val proposal = vision.presenter.choose(result.risk.copy(alerts = result.risk.alerts.filter { it.eventId !in waitingEvents && (!rapid || it.alertType == "perception_limited") }), now) ?: return
         if (!proposal.important && !speech.canQueueOrdinaryAlert) return
         if (pendingSpeech.size >= 2 && !proposal.important) return
         lastEvent = "${proposal.alert.eventId} · ${proposal.alert.alertType} · ${proposal.text}"
         Log.i("SG_ALERT", "raw event=${proposal.alert.eventId} type=${proposal.alert.alertType} sourceMs=${proposal.alert.timestampMs} receivedAtMs=$receivedAt confirmedAtMs=$now direction=${proposal.direction} score=${proposal.alert.riskScore} text=${proposal.text}")
-        val key = "$token:$epoch:${proposal.alert.eventId}:${proposal.alert.alertType}:${++speechSequence}"
-        pendingSpeech[key] = PendingSpeech(token, epoch, vision, proposal, result, key)
-        if (!speech.offer(proposal.text, proposal.important, key, vision.presenter.deadline(now), direction = proposal.direction)) pendingSpeech.remove(key)
+        val health = proposal.alert.alertType == "perception_limited"
+        val deadline = vision.presenter.deadline(now, receivedAt.takeUnless { videoMode || health })
+        val prefix = if (health) "health" else "target"
+        val key = "$prefix:$token:$epoch:${proposal.alert.eventId}:${proposal.alert.alertType}:${++speechSequence}"
+        pendingSpeech[key] = PendingSpeech(token, epoch, vision, proposal, result, key, deadline)
+        if (!speech.offer(proposal.text, proposal.important, key, deadline, direction = proposal.direction)) pendingSpeech.remove(key)
     }
     private fun onPlayback(event: SpeechPlaybackEvent) {
         diagnostics.record("audio",JSONObject().put("phase",event.phase.logName).put("event_id",event.eventId).put("requested_text",event.requestedText).put("spoken_text",event.spokenText).put("deadline_ms",event.validUntilElapsedMs).put("detail",event.detail).put("resource",event.resourceName))
+        if (event.eventId != null && event.eventId == pendingHealthKey) {
+            when (event.phase) {
+                SpeechPlaybackPhase.COMPLETED -> {
+                    auxiliaryAnnounced = true
+                    pendingHealthKey = null
+                }
+                SpeechPlaybackPhase.CANCELLED, SpeechPlaybackPhase.SUPPRESSED -> pendingHealthKey = null
+                else -> Unit
+            }
+            return
+        }
         if(event.eventId?.startsWith("local-space:")==true) {
             if(event.phase==SpeechPlaybackPhase.ON_START) localSpace.playbackStarted(event.eventId,event.elapsedRealtimeMs)
             if(event.phase in setOf(SpeechPlaybackPhase.ON_START,SpeechPlaybackPhase.SUPPRESSED,SpeechPlaybackPhase.CANCELLED)) localSpacePending=null
             return
         }
         if(event.eventId?.startsWith("semantic:")==true) {
-            if(event.phase==SpeechPlaybackPhase.ON_START) {
+            if(event.phase==SpeechPlaybackPhase.COMPLETED && event.eventId in semanticPending) {
                 environmentEngine.playbackStarted(event.eventId)
-                Log.i("SG_ENV", "onStart event=${event.eventId} text=${event.spokenText} resource=${event.resourceName}")
+                Log.i("SG_ENV", "completed event=${event.eventId} text=${event.spokenText} resource=${event.resourceName}")
             }
-            if(event.phase in setOf(SpeechPlaybackPhase.ON_START,SpeechPlaybackPhase.SUPPRESSED,SpeechPlaybackPhase.CANCELLED)) semanticPending.remove(event.eventId)
+            if(event.phase in setOf(SpeechPlaybackPhase.COMPLETED,SpeechPlaybackPhase.SUPPRESSED,SpeechPlaybackPhase.CANCELLED)) semanticPending.remove(event.eventId)
             return
         }
         val pending = pendingSpeech[event.eventId] ?: return
-        when (event.phase) {
-            SpeechPlaybackPhase.ON_START -> {
+        when {
+            SpeechRequestRules.commitsAlert(event.phase, pending.presentation.alert.alertType == "perception_limited") -> {
                 pendingSpeech.remove(event.eventId)
-                if (running && generation == pending.token && (!videoMode || videoEpoch == pending.epoch)) {
+                if (running && generation == pending.token && stage === pending.stage && (!videoMode || videoEpoch == pending.epoch)) {
                     val spokenIds = (pending.presentation.merged + pending.presentation.alert).map { it.eventId }.toSet()
                     pending.result.risk.frame.observations.filter { it.eventId in spokenIds }.forEach { observation ->
                         observation.features?.spatial?.bboxNormalized?.let { box ->
@@ -396,14 +463,18 @@ class MainActivity : ComponentActivity() {
                     worker?.execute { if (active && generation == pending.token) pending.stage.accept(pending.presentation) }
                 }
             }
-            SpeechPlaybackPhase.SUPPRESSED, SpeechPlaybackPhase.CANCELLED -> pendingSpeech.remove(event.eventId)
+            event.phase == SpeechPlaybackPhase.SUPPRESSED || event.phase == SpeechPlaybackPhase.CANCELLED ||
+                event.phase == SpeechPlaybackPhase.COMPLETED -> pendingSpeech.remove(event.eventId)
             else -> Unit
         }
     }
     private fun seekVideo(position: Long) {
         localSpace.reset(); speech.cancelLocalSpaceExcept(emptySet(),"session_changed"); localSpacePending=null; localSpaceStatus="局部空间：等待有效证据"; environmentEngine.reset(); semanticPending.clear(); environmentSpeechDeduplicator.reset()
-        spatialSnapshot = null; environmentOverview = "当前环境信息不足。"
+        spatialSnapshot = null
+        auxiliary = AuxiliaryHealth(spatialEnabled, depthEnabled)
+        clearOverview()
         videoEpoch++; pendingSpeech.clear(); speech.cancelAlerts("video_seek")
+        lastValidAtMs = 0L
         videoPosition = position.coerceIn(0, (videoDuration - 1).coerceAtLeast(0)); frame = null; videoBitmap = null; fps = 0f
         nextVideoPosition = videoPosition
         videoRateStart = 0; videoRateFrames = 0
@@ -413,6 +484,8 @@ class MainActivity : ComponentActivity() {
         if (!running) { requestStart(); return }
         videoPlaying = !videoPlaying
         if (videoPlaying) {
+            clearOverview()
+            speech.cancelMatching("video_resumed", includeStarted = true) { it.startsWith("overview-") }
             videoRateStart = 0; videoRateFrames = 0; status = "恢复文件分析"
             if (videoPosition >= videoDuration - 1) seekVideo(0) else pumpVideo(generation)
         }
@@ -421,6 +494,7 @@ class MainActivity : ComponentActivity() {
     private fun fail(message: String) {
         autoPolicy.failed()
         val ready = speech.isReady
+        if (ready) speech.cancelAlerts("input_failed")
         stopPerception(false, !ready); status = message
         if (!ready) return
         speech.offer(if (message.startsWith("摄像头")) "摄像头连接失败" else "视觉感知暂时中断", true, "failure-$generation", SystemClock.elapsedRealtime() + 2500)
@@ -431,6 +505,8 @@ class MainActivity : ComponentActivity() {
         if (!running) { if (stopSpeech) speech.stop(false); return }
         localSpace.reset(); speech.cancelLocalSpaceExcept(emptySet(),"session_changed"); localSpacePending=null; localSpaceStatus="局部空间：等待有效证据"; environmentEngine.reset(); semanticPending.clear(); environmentSpeechDeduplicator.reset(); environmentStatus="墙面：感知已停止"
         metricResearchStatus="米制研究：感知已停止，旧结果不再有效"
+        auxiliary = AuxiliaryHealth()
+        clearOverview()
         running = false; active = false; generation++; pendingSpeech.clear(); videoPlaying = false; videoEpoch++
         spatialSession?.let { old -> spatialReleasePending=true; old.release { spatialReleasePending=false; if(running) startSpatialSession() } }; spatialSession = null; spatialSnapshot = null; spatialStatus = "空间资源已释放"; environmentOverview = "当前环境信息不足。"
         imuMonitor?.close(); imuMonitor = null; cameraTimestampClock = "UNKNOWN"
@@ -471,7 +547,10 @@ class MainActivity : ComponentActivity() {
     private fun startSpatialSession() {
         localSpace.reset(); speech.cancelLocalSpaceExcept(emptySet(),"session_changed"); localSpacePending=null; localSpaceStatus="局部空间：等待有效证据"; environmentEngine.reset(); semanticPending.clear(); environmentSpeechDeduplicator.reset(); speech.cancelSemanticExcept(emptySet(),"semantic_settings_changed")
         environmentStatus=if(spatialEnabled) "墙面：等待有效语义观测" else "墙面：语义提示关闭"
-        spatialSnapshot = null; environmentOverview = "当前环境信息不足。"
+        spatialSnapshot = null
+        clearOverview()
+        speech.cancelMatching("settings_changed", includeStarted = true) { it.startsWith("overview-") || it.startsWith("status-aux-") }
+        auxiliary = if (running) AuxiliaryHealth(spatialEnabled, depthEnabled) else AuxiliaryHealth()
         imuMonitor?.close(); imuMonitor = null
         if(spatialReleasePending) return
         val previous = spatialSession; spatialSession = null
@@ -484,28 +563,30 @@ class MainActivity : ComponentActivity() {
         if(imuEnabled && !videoMode) imuMonitor = ImuMonitor(this)
         spatialStatus = "正在加载本地空间模型…"
         val token = generation
-        spatialSession = SpatialSessionAnalyzer(this, SpatialSettings(depthEnabled, spatialEnabled, gridEnabled,ignoreAuxThermalForTest,metricResearchEnabled,1, stage?.modelSha ?: "unavailable"), { result ->
+        spatialSession = SpatialSessionAnalyzer(this, SpatialSettings(depthEnabled, spatialEnabled, gridEnabled,ignoreAuxThermalForTest,metricResearchEnabled,2, stage?.modelSha ?: "unavailable"), { result ->
             val key = result.key
             if (running && generation == key.generation && (!videoMode || videoEpoch == key.epoch)) {
                 val pausedExact = videoMode && !videoPlaying && frame?.vision?.records?.frameIndex == key.frameIndex
-                if ((pausedExact || SystemClock.elapsedRealtime() - key.capturedAtMs <= SpatialSessionAnalyzer.RESULT_TTL_MS) && imuMonitor?.currentDeviceMotion()?.quality != MotionQuality.RAPID) spatialSnapshot = result
+                val now = SystemClock.elapsedRealtime()
+                val stable = imuMonitor?.currentDeviceMotion()?.quality != MotionQuality.RAPID && lastRapidAtMs < key.capturedAtMs
+                result.depth?.let {
+                    auxiliary = auxiliary.copy(depth = auxiliary.depth.result(key.capturedAtMs, now,
+                        SpatialSessionAnalyzer.RESULT_TTL_MS, stable && it.key == key && it.quality == "VALID"))
+                }
+                if ((pausedExact || now - key.capturedAtMs in 0..SpatialSessionAnalyzer.RESULT_TTL_MS) && stable) spatialSnapshot = result
                 else { result.bitmap.recycle(); result.heatmap?.recycle() }
                 spatialStatus = "源帧 #${key.frameIndex} · Depth ${result.depth?.latencyMs ?: "—"}ms · 语义 ${result.semantics?.latencyMs ?: "—"}ms"
             } else { result.bitmap.recycle(); result.heatmap?.recycle() }
         }, { state ->
-            if (running && generation == token) {
-                spatialStatus = state
-                val bitmap = videoBitmap; val records = frame?.vision?.records
-                // Only the one model-ready notification requests an initial paused snapshot.
-                // Error/thermal status must not recursively force another rejected request.
-                if (state.endsWith("同帧低频分析") && videoMode && !videoPlaying && bitmap != null && records != null) spatialSession?.offer(bitmap, SpatialFrameKey(token, videoEpoch, records.frameIndex, records.timestampMs, bitmap.width, bitmap.height, SystemClock.elapsedRealtime()), frame!!.vision.raw, force = true)
-            }
-        }, { key -> imuMonitor?.evidence(key) ?: MotionEvidence(MotionQuality.UNKNOWN, if(videoMode) "video not synchronized to device IMU" else "IMU disabled") }, ::onSemanticEvidence, {
-            if(running && generation==token) {
-                localSpace.invalidate(); speech.cancelLocalSpaceExcept(emptySet(),"scene_changed"); localSpaceStatus="局部空间：画面变化，等待确认"
+            if (running && generation == token) spatialStatus = state
+        }, { key -> imuMonitor?.evidence(key) ?: MotionEvidence(MotionQuality.UNKNOWN, if(videoMode) "video not synchronized to device IMU" else "IMU disabled") }, ::onSemanticEvidence, { key, risk ->
+            if (running && generation == key.generation && (!videoMode || videoEpoch == key.epoch)) {
+                val fresh = if (videoMode) videoPlaying else ResultFreshness.isCurrent(key.capturedAtMs, SystemClock.elapsedRealtime())
+                invalidateScene("scene_changed", risk?.takeIf { fresh && it.frameIndex == key.frameIndex })
+                localSpace.invalidate()
+                localSpaceStatus = "局部空间：画面变化，等待确认"
                 environmentEngine.invalidate(SystemClock.elapsedRealtime(),"墙面：画面变化，等待重新确认")
                 environmentSpeechDeduplicator.reset()
-                speech.cancelSemanticExcept(emptySet(),"semantic_scene_changed")
                 environmentStatus=environmentEngine.status
             }
         }, { record ->
@@ -525,13 +606,41 @@ class MainActivity : ComponentActivity() {
                 Log.i("SG_LOCAL_SPACE",localSpaceJson(record).toString())
                 serviceLocalSpace()
             }
-        }, { imuMonitor?.currentDeviceMotion() ?: MotionEvidence(MotionQuality.UNKNOWN,"current device motion unavailable") })
+        }, { imuMonitor?.currentDeviceMotion() ?: MotionEvidence(MotionQuality.UNKNOWN,"current device motion unavailable") },
+            onReady = {
+                val bitmap = videoBitmap
+                val vision = frame?.vision
+                if (running && generation == token && videoMode && !videoPlaying && bitmap != null && vision != null) {
+                    val records = vision.records
+                    spatialSession?.offer(bitmap, SpatialFrameKey(token, videoEpoch, records.frameIndex, records.timestampMs,
+                        bitmap.width, bitmap.height, SystemClock.elapsedRealtime()), vision.raw, force = true)
+                }
+            },
+            onProblem = { key, module, problem ->
+                if (running && generation == token && (key == null ||
+                    (key.generation == token && (!videoMode || videoEpoch == key.epoch)))) {
+                    val previous = auxiliary.semantics
+                    auxiliary = auxiliary.problem(module, problem)
+                    if (previous != auxiliary.semantics) {
+                        environmentEngine.invalidate(SystemClock.elapsedRealtime(), "环境识别受限，等待有效结果")
+                        localSpace.invalidate()
+                        speech.cancelMatching("semantic_unavailable") {
+                            it.startsWith("semantic:") || it.startsWith("local-space:") || it.startsWith("overview-")
+                        }
+                        spatialSnapshot = null
+                        clearOverview()
+                    }
+                }
+            })
+
     }
 
     private fun onSemanticEvidence(evidence: GroundEvidence, sceneCurrent: Boolean, motion: MotionEvidence) {
         val key=evidence.key; val now=SystemClock.elapsedRealtime()
-        if(!running || generation!=key.generation || (videoMode && (videoEpoch!=key.epoch || !videoPlaying))) return
+        if (!running || generation != key.generation || (videoMode && videoEpoch != key.epoch)) return
         val rapid=motion.quality==MotionQuality.RAPID || imuMonitor?.currentDeviceMotion()?.quality==MotionQuality.RAPID || lastRapidAtMs>=key.capturedAtMs
+        auxiliary = auxiliary.observeSemantics(evidence, now, sceneCurrent && !rapid, environmentEngine.config)
+        if (videoMode && !videoPlaying) return
         if(!sceneCurrent || rapid) environmentSpeechDeduplicator.reset()
         environmentEngine.observe(evidence,now,sceneCurrent,rapid)
         diagnostics.record("semantic",JSONObject().put("source_frame_key","${key.generation}:${key.epoch}:${key.frameIndex}").put("source_ms",key.timestampMs).put("source_age_ms",now-key.capturedAtMs).put("model_sha256",evidence.modelSha).put("model_input_size",evidence.inputSize).put("latency_ms",evidence.latencyMs).put("motion_quality",motion.quality.name).put("synchronized",motion.synchronized).put("scene_current",sceneCurrent).put("class_counts",JSONObject(evidence.cells.groupingBy{it.classId.toString()}.eachCount())).put("structures",JSONArray(environmentEngine.supports.map {environmentSupportJson(it)})).put("silence_reason",environmentEngine.silenceReason))
@@ -552,14 +661,17 @@ class MainActivity : ComponentActivity() {
         val notices=environmentEngine.pending(now)
         environmentStatus=environmentEngine.status
         speech.cancelSemanticExcept(environmentEngine.validIds(now),"semantic_expired")
-        if(!speech.isReady || muted || (videoMode && !videoPlaying) || pendingSpeech.isNotEmpty()) return
+        if(!speech.isReady || muted || (videoMode && !videoPlaying)) return
         for(notice in notices) {
+            if (notice.id in semanticPending) continue
+            if (SpeechRequestRules.isPriorityStructure(notice.id)) {
+                if (!speech.canScheduleStructure(notice.id)) continue
+            } else if (pendingSpeech.isNotEmpty() || !speech.canQueueOrdinaryAlert) continue
             if(environmentSpeechDeduplicator.alreadyHeard(generation,if(videoMode) videoEpoch else 0L,notice,now)) {
                 environmentEngine.acknowledgedByDetection(notice.id)
-                diagnostics.record("semantic_dedup",JSONObject().put("event_id",notice.id).put("reason","overlapping_compatible_yolo_actual_onStart"))
+                diagnostics.record("semantic_dedup",JSONObject().put("event_id",notice.id).put("reason","overlapping_compatible_yolo_completed"))
                 continue
             }
-            if(notice.id in semanticPending || !speech.canQueueOrdinaryAlert) continue
             semanticPending.add(notice.id)
             Log.i("SG_ENV", "proposed event=${notice.id} frame=${notice.frameIndex} sourceMs=${notice.sourceMs} deadline=${notice.validUntilMs} text=${notice.text} riskScore=unchanged")
             if(!speech.offer(notice.text,false,notice.id,notice.validUntilMs,notice.direction,requireExactSpeech=false)) semanticPending.remove(notice.id)
@@ -591,40 +703,129 @@ class MainActivity : ComponentActivity() {
         if(!speech.offer(notice.text!!,false,notice.eventId,notice.validUntilMs,notice.direction)) localSpacePending=null
     }
 
-    private fun describeEnvironment() {
-        overviewSpeechNote=""
-        if(imuMonitor?.currentDeviceMotion()?.quality==MotionQuality.RAPID) { spatialSnapshot=null; environmentOverview="当前环境信息不足。"; spatialStatus="UNKNOWN：设备快速转动"; return }
-        val snapshot = spatialSnapshot
-        val exactPaused = snapshot != null && videoMode && !videoPlaying && frame?.vision?.records?.frameIndex == snapshot.key.frameIndex
-        val current = snapshot != null && (exactPaused || SystemClock.elapsedRealtime() - snapshot.key.capturedAtMs <= SpatialSessionAnalyzer.RESULT_TTL_MS)
-        val primary = frame?.takeIf { ResultFreshness.isCurrent(it.receivedAtMs,SystemClock.elapsedRealtime()) }
-        environmentOverview = SemanticEvidence.summarize(if(current) snapshot?.semantics?.cells ?: emptyList() else emptyList(), if(current) snapshot?.detections ?: emptyList() else primary?.vision?.raw ?: emptyList(), SemanticSourceQuality(current = current || primary != null, readable = current || primary != null)).overview
-        Log.i("SG_OVERVIEW", "sourceFrame=${snapshot?.key?.frameIndex} current=$current text=$environmentOverview")
-        if(running && !muted && environmentOverview!="当前环境信息不足。") {
-            if(speech.canSpeakDynamic) speech.offer(environmentOverview,false,"overview-$generation-${SystemClock.elapsedRealtime()}",SystemClock.elapsedRealtime()+2500,requireExactSpeech=true)
-            else { overviewSpeechNote="缺少离线动态中文语音，当前描述无法朗读。"; speechStatus=overviewSpeechNote }
+    private fun serviceHealth(now: Long) {
+        if (videoMode && !videoPlaying) return
+        val primaryReady = !interrupted && frame?.let {
+            ResultFreshness.isCurrent(it.receivedAtMs, now) && it.vision.risk.frame.perception.status == "available"
+        } == true
+        if (!primaryReady || auxiliary.limited || auxiliary.waiting) {
+            healthySinceMs = null
+            speech.cancelMatching("recovery_invalid") { it.startsWith("status-recovered-") }
         }
-        if(muted) overviewSpeechNote="提醒已静音，仅显示描述文本。"
+        if (!primaryReady || !auxiliary.limited) {
+            speech.cancelMatching("limitation_ended") { it.startsWith("status-aux-") }
+            if (primaryReady && !auxiliary.waiting) {
+                val since = healthySinceMs ?: now.also { healthySinceMs = it }
+                if (now - since >= SpatialSessionAnalyzer.RESULT_TTL_MS) auxiliaryAnnounced = false
+            }
+        } else if (!auxiliaryAnnounced && pendingHealthKey == null && now >= nextHealthAttemptMs &&
+            !muted && speech.canQueueOrdinaryAlert && pendingSpeech.isEmpty()) {
+            val key = "status-aux-$generation-${++speechSequence}"
+            nextHealthAttemptMs = now + SpatialSessionAnalyzer.RESULT_TTL_MS
+            if (speech.offer("感知暂时受限", false, key, now + 2000)) pendingHealthKey = key
+        }
+    }
+
+    private fun clearOverview() {
+        overviewUntilMs = 0L
+        environmentOverview = "当前环境信息不足。"
+        overviewSpeechNote = ""
+    }
+
+    private fun invalidateScene(reason: String, current: RiskFrame? = null) {
+        if (reason == "rapid_motion") lastRapidAtMs = SystemClock.elapsedRealtime()
+        spatialSnapshot = null
+        clearOverview()
+        // A global image change alone does not invalidate a tracked target.
+        // Only the same frame can justify finishing an active sentence.
+        val keep = speech.playingEventId?.let { pendingSpeech[it] }?.takeIf {
+            current != null && it.requestKey.startsWith("target:") &&
+                it.token == generation && it.stage === stage && (!videoMode || it.epoch == videoEpoch) &&
+                it.stage.presenter.stillSupported(it.presentation, it.result.risk.frame, current, playing = true, sceneChanged = true)
+        }?.requestKey
+        speech.cancelMatching(reason, includeStarted = true) { it != keep && SpeechRequestRules.dependsOnScene(it) }
+    }
+
+    private fun describeEnvironment() {
+        val now = SystemClock.elapsedRealtime()
+        speech.cancelMatching("overview_replaced", includeStarted = true) { it.startsWith("overview-") }
+        clearOverview()
+        if (imuMonitor?.currentDeviceMotion()?.quality == MotionQuality.RAPID) {
+            spatialSnapshot = null
+            overviewSpeechNote = "设备正在快速转动，请稍后再试。"
+            return
+        }
+        val paused = videoMode && !videoPlaying
+        val primary = frame?.takeIf { paused || ResultFreshness.isCurrent(it.receivedAtMs, now) }
+        val snapshot = spatialSnapshot?.takeIf {
+            primary != null && if (paused) primary.vision.records.frameIndex == it.key.frameIndex
+            else now - it.key.capturedAtMs in 0 until SpatialSessionAnalyzer.RESULT_TTL_MS
+        }
+        if (!running || primary == null) {
+            overviewSpeechNote = if (running) "正在等待新画面，请稍后再试。" else "请先开始感知。"
+            return
+        }
+        environmentOverview = SemanticEvidence.summarize(snapshot?.semantics?.cells.orEmpty(),
+            snapshot?.detections ?: primary.vision.raw, SemanticSourceQuality(current = true, readable = true)).overview
+        val primaryUntil = if (paused) Long.MAX_VALUE else primary.receivedAtMs + ResultFreshness.MAX_AGE_MS
+        overviewUntilMs = if (paused || snapshot == null) primaryUntil
+            else minOf(primaryUntil, snapshot.key.capturedAtMs + SpatialSessionAnalyzer.RESULT_TTL_MS)
+        Log.i("SG_OVERVIEW", "sourceFrame=${snapshot?.key?.frameIndex} text=$environmentOverview")
+        overviewSpeechNote = when {
+            environmentOverview == "当前环境信息不足。" -> "当前环境信息不足。"
+            muted -> "提醒已静音，仅显示描述文本。"
+            !speech.canSpeakDynamic -> "离线中文语音暂不可用，仅显示描述文本。"
+            !speech.offer(environmentOverview, false, "overview-$generation-$now", minOf(now + 2500, overviewUntilMs),
+                requireExactSpeech = true) -> "描述未能朗读，请稍后再试。"
+            else -> ""
+        }
+    }
+
+    @Composable private fun SettingSwitch(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.bodyLarge)
+            Switch(checked, onCheckedChange = null)
+        }
+    }
+
+    private fun changeAutoStart(value: Boolean) {
+        autoStart = value
+        autoPolicy.enabled = value
+        getSharedPreferences("perception", MODE_PRIVATE).edit().putBoolean("auto_start", value).apply()
     }
 
     @Composable private fun SpatialPanel() {
-        AlertDialog(onDismissRequest = { spatialPanel = false }, title = { Text("开发者工具 · 研究证据") }, confirmButton = { TextButton({ spatialPanel = false }) { Text("返回画面") } },
+        AlertDialog(onDismissRequest = { spatialPanel = false }, title = { Text("开发者工具 · 研究证据", Modifier.semantics { heading() }) }, confirmButton = { TextButton({ spatialPanel = false }) { Text("返回画面") } },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment=Alignment.CenterVertically) { Text("打开应用自动感知",Modifier.weight(1f),fontSize=12.sp); Switch(autoStart,{autoStart=it; autoPolicy.enabled=it; getSharedPreferences("perception",MODE_PRIVATE).edit().putBoolean("auto_start",it).apply()},Modifier.semantics{contentDescription="前台自动启动感知"}) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("Depth Anything V2 Small", Modifier.weight(1f), fontSize = 12.sp); Switch(depthEnabled, { depthEnabled=it; startSpatialSession() }, Modifier.semantics { contentDescription = "启用相对深度" }) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("米制墙距研究 · 默认关闭",Modifier.weight(1f),fontSize=12.sp); Switch(metricResearchEnabled,{metricResearchEnabled=it;metricResearchStatus=if(it) "等待同帧研究证据，自动语音关闭" else "米制墙距研究关闭";startSpatialSession()},Modifier.semantics {contentDescription="启用米制墙距研究，不产生语音或导航建议"}) }
+                SettingSwitch("打开应用自动感知", autoStart, ::changeAutoStart)
+                SettingSwitch("相对深度 · Depth Anything V2 Small", depthEnabled) { depthEnabled = it; startSpatialSession() }
+                SettingSwitch("米制墙距研究，默认关闭", metricResearchEnabled) {
+                    metricResearchEnabled = it
+                    metricResearchStatus = if (it) "等待同帧研究证据，自动语音关闭" else "米制墙距研究关闭"
+                    startSpatialSession()
+                }
                 Text(metricResearchStatus,fontSize=11.sp)
                 Text("米制数据仅用于研究；P10/P90 是区域分布，不是准确率区间。局部走廊候选仍在 PC 验证。",fontSize=11.sp)
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("SegFormer ADE20K", Modifier.weight(1f), fontSize = 12.sp); Switch(spatialEnabled, { spatialEnabled=it; startSpatialSession() }, Modifier.semantics { contentDescription = "启用环境语义" }) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("15×15 Spatial Grid", Modifier.weight(1f), fontSize=12.sp); Switch(gridEnabled, { gridEnabled=it; startSpatialSession() }, Modifier.semantics { contentDescription="启用空间网格" }) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("IMU 运动质量", Modifier.weight(1f), fontSize=12.sp); Switch(imuEnabled, { imuEnabled=it; startSpatialSession() }, Modifier.semantics { contentDescription="启用运动传感器" }) }
+                SettingSwitch("环境语义 · SegFormer ADE20K", spatialEnabled) { spatialEnabled = it; startSpatialSession() }
+                SettingSwitch("空间网格 · 15×15 Spatial Grid", gridEnabled) { gridEnabled = it; startSpatialSession() }
+                SettingSwitch("运动传感器 · IMU", imuEnabled) { imuEnabled = it; startSpatialSession() }
+                Text("预览图层", Modifier.semantics { heading() })
                 for (view in listOf("原始画面", "深度热图", "深度叠层", "环境语义", "Spatial Grid")) FilterChip(spaceView==view, { spaceView=view }, label={Text(view)})
-                Text("语义图层", fontSize=12.sp)
+                Text("语义图层", Modifier.semantics { heading() })
                 for (layer in listOf("Ground", "Wall", "Door", "Tree / Vegetation", "Static Structures", "All Semantics")) FilterChip(semanticLayer==layer, { semanticLayer=layer; spaceView="环境语义" }, label={Text(layer,fontSize=11.sp)})
                 Text("叠层透明度 ${(layerAlpha*100).toInt()}%", fontSize=12.sp)
-                Slider(layerAlpha, { layerAlpha=it }, valueRange=.1f.. .75f)
+                Slider(layerAlpha, { layerAlpha=it }, valueRange=.1f.. .75f, modifier = Modifier.semantics {
+                    contentDescription = "叠层透明度"
+                    stateDescription = "${(layerAlpha * 100).toInt()}%"
+                })
                 Text("画面使用模型实际源帧快照；超期显示 UNKNOWN。暖色相对较近，冷色较远；不是米制距离。语义不是安全或碰撞判断。",fontSize=11.sp)
-                Text(spatialStatus,fontSize=11.sp)
+                Text("环境识别${auxiliary.semantics.label}。相对深度${auxiliary.depth.state.label}。")
+                Text(spatialStatus, style = MaterialTheme.typography.bodyMedium)
                 Text(wallShadowStatus,fontSize=12.sp)
                 Text("墙面接近：仅研究记录，自动播报关闭")
                 Text("单级台阶与路缘：模型识别能力尚未验证，自动提醒关闭")
@@ -644,72 +845,91 @@ class MainActivity : ComponentActivity() {
                     Text(videoName)
                     Button(::togglePlayback) {Text(if(videoPlaying) "暂停视频" else "播放视频")}
                     Text("${timeLabel(videoPosition)} / ${timeLabel(videoDuration)}")
-                    Slider(videoPosition.toFloat(),{if(running) seekVideo(it.toLong()) else videoPosition=it.toLong()},valueRange=0f..videoDuration.coerceAtLeast(1).toFloat(),modifier=Modifier.semantics{contentDescription="视频分析时间轴"})
+                    Slider(videoPosition.toFloat(),{if(running) seekVideo(it.toLong()) else videoPosition=it.toLong()},valueRange=0f..videoDuration.coerceAtLeast(1).toFloat(),modifier=Modifier.semantics {
+                        contentDescription = "视频分析时间轴"
+                        stateDescription = "已播放${timeLabel(videoPosition)}，共${timeLabel(videoDuration)}"
+                    })
                 }
                 Button({ describeEnvironment() }) { Text("描述周围环境") }
-                Text(environmentOverview,fontSize=12.sp)
+                Text(environmentOverview)
+                if (overviewSpeechNote.isNotBlank() && overviewSpeechNote != environmentOverview) Text(overviewSpeechNote)
             } })
     }
 
     @Composable private fun SettingsPanel() {
-        AlertDialog(onDismissRequest={settingsPanel=false},title={Text("设置")},confirmButton={TextButton({settingsPanel=false}) {Text("返回")}},
+        AlertDialog(onDismissRequest={settingsPanel=false},title={Text("设置", Modifier.semantics { heading() })},confirmButton={TextButton({settingsPanel=false}) {Text("返回")}},
             text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment=Alignment.CenterVertically) { Text("打开应用自动感知",Modifier.weight(1f)); Switch(autoStart,{autoStart=it;autoPolicy.enabled=it;getSharedPreferences("perception",MODE_PRIVATE).edit().putBoolean("auto_start",it).apply()},Modifier.semantics{contentDescription="前台自动启动感知"}) }
+                SettingSwitch("打开应用自动感知", autoStart, ::changeAutoStart)
                 Text("摄像头权限："+if(checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) "已授权" else "未授权")
                 OutlinedButton({startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))},Modifier.fillMaxWidth().heightIn(min=52.dp)) {Text("管理摄像头权限")}
                 OutlinedButton({autoPolicy.sourceChanged(true);videoPicker.launch(arrayOf("video/*"));settingsPanel=false},Modifier.fillMaxWidth().heightIn(min=52.dp)) {Text("分析本地视频")}
                 if(videoMode) OutlinedButton({stopPerception(false);videoMode=false;autoPolicy.sourceChanged(false);settingsPanel=false;requestStart()},Modifier.fillMaxWidth().heightIn(min=52.dp)) {Text("返回实时相机")}
                 OutlinedButton({settingsPanel=false;spatialPanel=true},Modifier.fillMaxWidth().heightIn(min=52.dp)) {Text("开发者工具")}
-                Row(verticalAlignment=Alignment.CenterVertically) {
-                    Text("使用旧版目标模型",Modifier.weight(1f))
-                    Switch(baselineDetector,{ baselineDetector=it
-                        getSharedPreferences("perception",MODE_PRIVATE).edit().putBoolean("baseline_detector",it).apply()
-                        if(running) {stopPerception(false);startPerception()}
-                    },Modifier.semantics {contentDescription="切换旧版 YOLO26n；关闭使用 YOLOE"})
+                SettingSwitch("使用旧版目标模型 YOLO26n", baselineDetector) {
+                    baselineDetector = it
+                    getSharedPreferences("perception", MODE_PRIVATE).edit().putBoolean("baseline_detector", it).apply()
+                    if (running) { stopPerception(false); startPerception() }
                 }
-                Text("此版本使用 CameraX 与离线 YOLOE；不提供距离或通行方向语音。",style=MaterialTheme.typography.bodySmall)
+                Text("关闭此选项使用 YOLOE。切换模型会重新启动正在运行的感知。")
                 Text("图像在本地处理。环境提示补充盲杖与导盲犬；未提醒不代表前方没有障碍。单级台阶、路缘及数值距离自动播报尚未启用。",style=MaterialTheme.typography.bodyMedium)
             }})
     }
     private fun exportDiagnostics() { exportDocument.launch("SightGuard-0.7-diagnostics.json") }
     private fun perceptionState(): String = when {
         !running -> if(status.contains("权限") || status.contains("失败")) "感知暂时受限。" else "感知已停止。"
-        frame==null && !interrupted -> "正在启动。"
-        interrupted || frame?.vision?.risk?.frame?.perception?.status!="available" || ((spatialEnabled || depthEnabled) && spatialStatus.startsWith("UNKNOWN")) -> "感知暂时受限。"
+        videoMode && !videoPlaying -> "视频已暂停。"
+        interrupted -> "视觉感知暂时中断。"
+        frame == null && lastValidAtMs == 0L -> "正在启动。"
+        frame?.let { !ResultFreshness.isCurrent(it.receivedAtMs, SystemClock.elapsedRealtime()) ||
+            it.vision.risk.frame.perception.status != "available" } != false -> "目标感知暂时受限。"
+        auxiliary.limited -> "感知暂时受限。"
+        auxiliary.waiting -> "目标检测运行中，辅助感知准备中。"
+        !spatialEnabled -> "目标检测运行中，环境识别已关闭。"
         else -> "正在感知。"
     }
     private fun currentAlertText(): String {
         if(!running) return if(status.contains("权限") || status.contains("失败")) "当前感知受限。" else "感知已停止。"
+        if (videoMode && !videoPlaying) return "视频暂停期间不播报自动提醒。"
         val now=SystemClock.elapsedRealtime()
-        val current=frame?.takeIf { ResultFreshness.isCurrent(it.receivedAtMs,now) }
-        val risk=current?.vision?.risk?.frame?.events?.filter { it.observedNow && it.state==EventState.ACTIVE && it.assessment?.level in setOf(org.sightguard.app.core.RiskLevel.MEDIUM,org.sightguard.app.core.RiskLevel.HIGH) }?.maxByOrNull { it.assessment?.score ?: 0.0 }
+        val current = frame?.takeIf { ResultFreshness.isCurrent(it.receivedAtMs, now) } ?: return "当前感知受限。"
+        val risk=current.vision.risk.frame.events.filter { it.observedNow && it.state==EventState.ACTIVE && it.assessment?.level in setOf(org.sightguard.app.core.RiskLevel.MEDIUM,org.sightguard.app.core.RiskLevel.HIGH) }.maxByOrNull { it.assessment?.score ?: 0.0 }
         val environment=environmentEngine.currentNotices(now).take(2).map { it.text }
         val texts=mutableListOf<String>()
         if(risk!=null) texts.add("检测到${Labels.detectionNames.getOrElse(risk.classId){"目标"}}，请注意。")
         texts.addAll(environment)
         localSpace.current?.takeIf {it.status=="SUPPORTED_CANDIDATE" && now<it.validUntilMs}?.text?.let {texts.add(it)}
-        return texts.joinToString("\n").ifBlank { if(current==null || interrupted) "当前感知受限。" else "暂无已确认的提醒。" }
+        return texts.joinToString("\n").ifBlank { if(interrupted || current.vision.risk.frame.perception.status != "available") "当前感知受限。" else "暂无已确认的提醒。" }
     }
     @Composable private fun Screen() {
-        if(permissionExplanation) AlertDialog(onDismissRequest={permissionExplanation=false;autoPolicy.manualStop()},title={Text("摄像头权限用途")},
-            text={Text("SightGuard 使用后置摄像头在设备本地识别环境，不上传画面。授权后前台自动感知；可随时停止、静音或在设置中修改权限。")},
+        if(permissionExplanation) AlertDialog(onDismissRequest={permissionExplanation=false;autoPolicy.manualStop()},title={Text("摄像头权限用途", Modifier.semantics { heading() })},
+            text={Text("SightGuard 使用后置摄像头在设备本地识别环境，不上传画面。授权后前台自动感知；可随时停止、静音或在设置中修改权限。", Modifier.verticalScroll(rememberScrollState()))},
             confirmButton={TextButton({permissionExplanation=false;permission.launch(Manifest.permission.CAMERA)}) {Text("继续授权")}},
             dismissButton={TextButton({permissionExplanation=false;autoPolicy.manualStop()}) {Text("暂不开启")}})
         if(settingsPanel) SettingsPanel()
         if(spatialPanel) SpatialPanel()
         // Reading displayNow subscribes to freshness changes; no automatic accessibility announcement.
         val now=displayNow
-        val silence=when {
-            muted -> "用户已静音。"
-            !running -> status
-            spatialStatus.startsWith("UNKNOWN") -> "当前模型运行受限。"
-            now-lastValidAtMs>3500 && lastValidAtMs>0 -> "感知结果已过期。"
-            else -> environmentEngine.silenceReason
-        }
-        AccessibleHome(perceptionState(),currentAlertText(),silence,lastSpeech,
-            environmentOverview.takeIf { it!="当前环境信息不足。" }?.let {it+if(overviewSpeechNote.isBlank()) "" else "\n$overviewSpeechNote"},running,muted,
+        val silence = buildList {
+            if (muted) add("提醒已静音。")
+            when {
+                !running -> add(status)
+                videoMode && !videoPlaying -> add("可使用“描述周围”查看暂停画面。")
+                interrupted || (lastValidAtMs > 0 && now - lastValidAtMs > ResultFreshness.MAX_AGE_MS) -> add("感知结果已过期。")
+                frame == null -> add("等待有效画面。")
+                frame?.vision?.risk?.frame?.perception?.status != "available" -> add("目标检测结果受限。")
+                auxiliary.limited -> add("目标检测仍在运行。")
+                spatialEnabled && !auxiliary.waiting -> add(environmentEngine.silenceReason)
+            }
+            if (running && auxiliary.detail.isNotBlank()) add(auxiliary.detail + "。")
+        }.joinToString(" ")
+        val description = listOfNotNull(
+            environmentOverview.takeUnless { it == "当前环境信息不足。" },
+            overviewSpeechNote.takeIf { it.isNotBlank() },
+        ).joinToString("\n")
+        AccessibleHome(perceptionState(),currentAlertText(),silence,lastSpeech,description,running,muted,
             ::describeEnvironment,{muted=!muted;speech.setMuted(muted);getSharedPreferences("perception",MODE_PRIVATE).edit().putBoolean("muted",muted).apply()},
-            {if(running) {autoPolicy.manualStop();stopPerception()} else requestStart()}, {settingsPanel=true}) { PreviewContent() }
+            {if(running) {autoPolicy.manualStop();stopPerception()} else requestStart()}, {settingsPanel=true},
+            readDescription = overviewSpeechNote.isNotBlank()) { PreviewContent() }
     }
     @Composable private fun PreviewContent() {
         val snapshot=spatialSnapshot
@@ -816,7 +1036,10 @@ class MainActivity : ComponentActivity() {
             Text("${grid.state} · 运动 ${grid.motion.quality}\n黄=地面 紫=墙 红=检测框/家具语义 粉=冲突 青=植被 灰=UNKNOWN/降级\n同帧研究证据，非安全通行网格",Modifier.align(Alignment.TopStart).padding(top=30.dp,start=8.dp).background(Color(0xCC090E17)).padding(5.dp),fontSize=9.sp,color=Color.White)
         }
     }
-    internal fun sessionDiagnostics(): JSONObject = JSONObject().put("localSpaceStatus",localSpace.current?.status).put("previewBandVisible",localSpacePreviewRecord(SystemClock.elapsedRealtime())!=null).put("previewBandCells",localSpace.current?.previewCells?.size ?: 0).put("arActive",false).put("cameraBackend","CameraX").put("detectorModelSha",stage?.modelSha).put("running",running).put("generation",generation).put("modelReady",stage!=null).put("frameIndex",frame?.vision?.records?.frameIndex ?: -1).put("source",if(videoMode) "video" else "camera").put("explicitStop",autoPolicy.explicitlyStopped).put("releasePending",primaryReleasePending).put("spatialReleasePending",spatialReleasePending).put("semanticEnabled",spatialEnabled).put("debugThermalOverride",ignoreAuxThermalForTest).put("muted",muted).put("settingsPanel",settingsPanel).put("developerPanel",spatialPanel).put("currentAlert",currentAlertText()).put("environmentStatus",environmentStatus).put("fps",fps).put("latencyMs",latencyMs).put("speechStatus",speechStatus).put("lastSpeech",lastSpeech)
+    internal fun sessionDiagnostics(): JSONObject = JSONObject().put("localSpaceStatus",localSpace.current?.status).put("previewBandVisible",localSpacePreviewRecord(SystemClock.elapsedRealtime())!=null).put("previewBandCells",localSpace.current?.previewCells?.size ?: 0).put("arActive",false).put("cameraBackend","CameraX").put("detectorModelSha",stage?.modelSha).put("running",running).put("generation",generation).put("modelReady",stage!=null).put("frameIndex",frame?.vision?.records?.frameIndex ?: -1).put("source",if(videoMode) "video" else "camera").put("explicitStop",autoPolicy.explicitlyStopped).put("releasePending",primaryReleasePending).put("spatialReleasePending",spatialReleasePending).put("semanticEnabled",spatialEnabled)
+        .put("semanticsHealth", auxiliary.semantics.state.name).put("depthHealth", auxiliary.depth.state.name)
+        .put("semanticsLastValidMs", auxiliary.semantics.lastValidMs).put("depthLastValidMs", auxiliary.depth.lastValidMs)
+        .put("debugThermalOverride",ignoreAuxThermalForTest).put("muted",muted).put("settingsPanel",settingsPanel).put("developerPanel",spatialPanel).put("currentAlert",currentAlertText()).put("environmentStatus",environmentStatus).put("fps",fps).put("latencyMs",latencyMs).put("speechStatus",speechStatus).put("lastSpeech",lastSpeech)
     private fun timeLabel(ms: Long) = "%02d:%02d".format(ms / 60000, ms / 1000 % 60)
     private fun recordJson(result: VisionResult): JSONObject = JSONObject()
         .put("android_relevance_policy", "android-relevance-1.0")

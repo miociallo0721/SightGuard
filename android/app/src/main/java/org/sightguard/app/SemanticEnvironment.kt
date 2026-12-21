@@ -37,11 +37,13 @@ data class EnvironmentConfig(
     val resolutionFallbackAgeMs: Long = 400,
     val resolutionFallbackCount: Int = 2,
     val resolutionFallbackPrimarySlow: Int = 5,
+    val wallRepeatMs: Long = 0,
 ) {
     init {
         require(schemaVersion in 1..3 && maxSourceAgeMs>0 && sampleIntervalMs>0)
         require(preferredInputSize in setOf(256,320,384))
         require(resolutionFallbackAgeMs in 1..maxSourceAgeMs && resolutionFallbackCount>=2 && resolutionFallbackPrimarySlow>0)
+        require(wallRepeatMs == 0L || wallRepeatMs > maxSourceAgeMs)
         require(automaticModelRequirements.values.all { it.matches(Regex("[0-9a-f]{64}")) })
         require(recoveryMs>sampleIntervalMs && cooldownMs>=0 && confirmationCount>=2)
         require(minConfirmationSpanMs>0 && minCells>0)
@@ -78,11 +80,27 @@ class SemanticStructureMeasure(private val config: EnvironmentConfig) {
     fun components(cells: List<SemanticCell>): List<EnvironmentSupport> {
         val valid=cells.filter { family(it.classId)!=null && it.confidence.isFinite() && it.confidence in 0f..1f && confidence(it) in confidenceThreshold(it.classId)..1f &&
             listOf(it.left,it.top,it.right,it.bottom).all { v->v.isFinite() && v in 0f..1f } && it.left<it.right && it.top<it.bottom }
+        return regions(valid).map { component ->
+            val ids = component.map { it.classId }.toSet()
+            val kind = if (ids == EnvironmentKind.STEP.classIds) EnvironmentKind.STEP else family(component.first().classId)!!
+            if (kind != EnvironmentKind.STAIRS || 121 !in ids) {
+                measureRegion(component, ids, kind)
+            } else {
+                // Keep one identity and the raw labels. A step cannot connect isolated stair pixels.
+                fun strongest(label: EnvironmentKind) = regions(component.filter { it.classId in label.classIds })
+                    .map { measureRegion(it, ids, label) }
+                    .maxWith(compareBy<EnvironmentSupport> { it.supported }.thenBy { it.roiFraction })
+                strongest(EnvironmentKind.STAIRS).takeIf { it.supported } ?: strongest(EnvironmentKind.STEP)
+            }
+        }.sortedByDescending { it.roiFraction }
+    }
+
+    private fun regions(valid: List<SemanticCell>): List<List<SemanticCell>> {
         if(valid.isEmpty()) return emptyList()
         val widths=valid.map { it.right-it.left }.sorted(); val heights=valid.map { it.bottom-it.top }.sorted()
         val dx=widths[widths.size/2]; val dy=heights[heights.size/2]
         fun index(c: SemanticCell) = (c.left/dx).roundToInt() to (c.top/dy).roundToInt()
-        val grid=valid.groupBy { index(it) }; val remaining=valid.toMutableSet(); val result=mutableListOf<EnvironmentSupport>()
+        val grid=valid.groupBy { index(it) }; val remaining=valid.toMutableSet(); val result=mutableListOf<List<SemanticCell>>()
         while(remaining.isNotEmpty()) {
             val first=remaining.first(); remaining.remove(first)
             val queue=ArrayDeque<SemanticCell>(); queue.add(first); val component=mutableListOf<SemanticCell>()
@@ -96,43 +114,51 @@ class SemanticStructureMeasure(private val config: EnvironmentConfig) {
                     if(family(other.classId)==family(first.classId) && touches && remaining.remove(other)) queue.add(other)
                 }
             }
-            val ids=component.map { it.classId }.toSet()
-            val kind=if(family(first.classId)==EnvironmentKind.STAIRS && ids.none {it==53 || it==59}) EnvironmentKind.STEP else family(first.classId)!!
-            val threshold=config.threshold(kind)
-            val attentionLeft=if(kind.furniture || kind in setOf(EnvironmentKind.POLE,EnvironmentKind.RAILING)) .08f else config.roiLeft
-            val attentionRight=if(kind.furniture || kind in setOf(EnvironmentKind.POLE,EnvironmentKind.RAILING)) .92f else config.roiRight
-            val accepted=component.filter { confidence(it)>=threshold.confidence }
-            var area=0f; var weighted=0f; var rawWeighted=0f; var count=0; var centerSum=0f
-            accepted.forEach { c ->
-                val overlap=max(0f,min(attentionRight,c.right)-max(attentionLeft,c.left))*max(0f,min(config.roiBottom,c.bottom)-max(config.roiTop,c.top))
-                if(overlap>0) { area+=overlap; weighted+=overlap*confidence(c); rawWeighted+=overlap*c.confidence; centerSum+=overlap*(c.left+c.right)/2; count++ }
-            }
-            val fraction=(area/((attentionRight-attentionLeft)*(config.roiBottom-config.roiTop))).coerceAtMost(1f)
-            val center=if(area>0) centerSum/area else .5f
-            val direction=if(kind==EnvironmentKind.WALL) Direction.CENTER else when { center<1f/3->Direction.LEFT; center>2f/3->Direction.RIGHT; else->Direction.CENTER }
-            val confidences=accepted.map { confidence(it) }.sorted()
-            result+=EnvironmentSupport(kind,fraction,if(area>0) weighted/area else 0f,count,
-                fraction>=threshold.minFraction && count>=threshold.minCells,ids,direction,
-                component.minOf { it.left },component.minOf { it.top },component.maxOf { it.right },component.maxOf { it.bottom },
-                accepted.map { ((it.top+it.bottom)*32).toInt().coerceIn(0,63)*64+((it.left+it.right)*32).toInt().coerceIn(0,63) }.toSet(),
-                confidences.getOrElse((confidences.size*.1f).toInt()) { 0f },
-                if(area>0) rawWeighted/area else 0f,
-                if(kind.furniture && config.useFamilyConfidence && accepted.any {it.familyConfidence!=null}) "furniture_family_softmax_sum" else "raw_class")
+            result.add(component)
         }
-        return result.sortedByDescending { it.roiFraction }
+        return result
+    }
+
+    private fun measureRegion(accepted: List<SemanticCell>, ids: Set<Int>, kind: EnvironmentKind): EnvironmentSupport {
+        val threshold=config.threshold(kind)
+        val attentionLeft=if(kind.furniture || kind in setOf(EnvironmentKind.POLE,EnvironmentKind.RAILING)) .08f else config.roiLeft
+        val attentionRight=if(kind.furniture || kind in setOf(EnvironmentKind.POLE,EnvironmentKind.RAILING)) .92f else config.roiRight
+        var area=0f; var weighted=0f; var rawWeighted=0f; var count=0; var centerSum=0f
+        accepted.forEach { c ->
+            val overlap=max(0f,min(attentionRight,c.right)-max(attentionLeft,c.left))*max(0f,min(config.roiBottom,c.bottom)-max(config.roiTop,c.top))
+            if(overlap>0) { area+=overlap; weighted+=overlap*confidence(c); rawWeighted+=overlap*c.confidence; centerSum+=overlap*(c.left+c.right)/2; count++ }
+        }
+        val fraction=(area/((attentionRight-attentionLeft)*(config.roiBottom-config.roiTop))).coerceAtMost(1f)
+        val center=if(area>0) centerSum/area else .5f
+        val direction=if(kind==EnvironmentKind.WALL) Direction.CENTER else when { center<1f/3->Direction.LEFT; center>2f/3->Direction.RIGHT; else->Direction.CENTER }
+        val confidences=accepted.map { confidence(it) }.sorted()
+        return EnvironmentSupport(kind,fraction,if(area>0) weighted/area else 0f,count,
+            fraction>=threshold.minFraction && count>=threshold.minCells,ids,direction,
+            accepted.minOf { it.left },accepted.minOf { it.top },accepted.maxOf { it.right },accepted.maxOf { it.bottom },
+            accepted.map { ((it.top+it.bottom)*32).toInt().coerceIn(0,63)*64+((it.left+it.right)*32).toInt().coerceIn(0,63) }.toSet(),
+            confidences.getOrElse((confidences.size*.1f).toInt()) { 0f },
+            if(area>0) rawWeighted/area else 0f,
+            if(kind.furniture && config.useFamilyConfidence && accepted.any {it.familyConfidence!=null}) "furniture_family_softmax_sum" else "raw_class")
     }
 }
 
 /** Source-time confirmation and per-region identity. Elapsed time gates actual playback freshness. */
 class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig()) {
     private data class Track(val serial: Long,var support: EnvironmentSupport,var first: Double,var last: Double,
-        var lastCapture: Long,var count: Int=1,var id: String?=null,var spoken: Boolean=false,var notice: EnvironmentNotice?=null,
-        var heardByDetection: Boolean=false)
+        var lastCapture: Long,var count: Int=0,var id: String?=null,var spoken: Boolean=false,var notice: EnvironmentNotice?=null,
+        var heardByDetection: Boolean=false) {
+        fun clearConfirmation() {
+            count=0
+            notice=null
+            id=null
+        }
+    }
     private val tracks=mutableListOf<Track>()
     private val recentlySpoken=mutableListOf<Pair<EnvironmentSupport,Double>>()
     private val measure=SemanticStructureMeasure(config)
     private var session: Pair<Long,Long>?=null
     private var lastSource=Double.NEGATIVE_INFINITY
+    private var lastWallSource = Double.NEGATIVE_INFINITY
     private var sequence=0L
     private var modelSha: String?=null
     var status: String="环境：等待有效语义观测"; private set
@@ -140,7 +166,7 @@ class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig(
     var supports: List<EnvironmentSupport> = emptyList(); private set
     val approachEnabled: Boolean=false
     fun reset() {
-        tracks.clear(); recentlySpoken.clear(); session=null; lastSource=Double.NEGATIVE_INFINITY; supports=emptyList(); modelSha=null
+        tracks.clear(); recentlySpoken.clear(); session=null; lastSource=Double.NEGATIVE_INFINITY; lastWallSource=Double.NEGATIVE_INFINITY; supports=emptyList(); modelSha=null
         status="环境：等待有效语义观测"; silenceReason="当前没有满足提醒条件的证据。"
     }
     /** Compatibility summary: one entry per kind, confirmation still consumes individual regions. */
@@ -157,7 +183,7 @@ class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig(
         if(session!=(key.generation to key.epoch)) { reset(); session=key.generation to key.epoch }
         if(modelSha!=evidence.modelSha) {
             // New model must establish its own observations; keep already-heard identities.
-            tracks.forEach {it.notice=null;it.count=0;it.first=key.timestampMs}
+            tracks.forEach { it.clearConfirmation() }
             modelSha=evidence.modelSha
         }
         val eligibleKinds=config.automaticKinds.filter {config.automaticModelRequirements[it]?.let {sha->sha==evidence.modelSha} ?: true}.toSet()
@@ -169,20 +195,27 @@ class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig(
         expire(nowMs); supports=measure.components(evidence.cells); val used=mutableSetOf<Long>()
         supports.filter { it.supported }.forEach { support ->
             val old=tracks.filter { it.serial !in used && overlap(it.support,support)>=.35f }.maxByOrNull { overlap(it.support,support) }
-            val track=if(old==null) Track(++sequence,support,key.timestampMs,key.timestampMs,key.capturedAtMs).also { tracks.add(it) }
-                else old.apply {
-                    if(count==0) first=key.timestampMs
-                    count++; last=key.timestampMs; lastCapture=key.capturedAtMs
-                    this.support=if(this.support.kind==EnvironmentKind.STAIRS && support.kind==EnvironmentKind.STEP) support.copy(kind=EnvironmentKind.STAIRS,rawClassIds=this.support.rawClassIds+support.rawClassIds)
-                        else support.copy(rawClassIds=this.support.rawClassIds+support.rawClassIds)
-                }
+            val track=old ?: Track(++sequence,support,key.timestampMs,key.timestampMs,key.capturedAtMs).also { tracks.add(it) }
             used.add(track.serial)
-            if(track.support.kind in eligibleKinds && track.count>=config.threshold(track.support.kind).confirmations && key.timestampMs-track.first>=config.minConfirmationSpanMs) {
-                if(track.id==null) track.id="semantic:${key.generation}:${key.epoch}:${track.support.kind}:${track.serial}"
+            // The region remembers playback across labels. Only consecutive eligible observations confirm a label.
+            val eligible=support.kind in eligibleKinds
+            if(!eligible || track.support.kind!=support.kind) track.clearConfirmation()
+            track.last=key.timestampMs
+            track.lastCapture=key.capturedAtMs
+            track.support=if(track.count==0) support else support.copy(rawClassIds=track.support.rawClassIds+support.rawClassIds)
+            if(!eligible) return@forEach
+            if(track.count==0) track.first=key.timestampMs
+            track.count++
+            if(track.count>=config.threshold(support.kind).confirmations && key.timestampMs-track.first>=config.minConfirmationSpanMs) {
+                if(track.id==null) track.id="semantic:${key.generation}:${key.epoch}:${support.kind}:${++sequence}"
                 track.notice=EnvironmentNotice(track.id!!,track.support.kind,key.timestampMs,key.frameIndex,key.capturedAtMs+config.maxSourceAgeMs,track.support.direction,track.support.rawClassIds,track.support)
             }
         }
-        tracks.filter { it.serial !in used }.forEach { it.notice=null; if(it.id==null) it.count=0 }
+        tracks.filter { it.serial !in used }.forEach {
+            it.notice=null
+            if((!it.spoken && !it.heardByDetection) || (config.wallRepeatMs > 0 && it.support.kind == EnvironmentKind.WALL))
+                it.clearConfirmation()
+        }
         val current=tracks.filter { it.serial in used && it.notice!=null }
         status=when {
             current.isNotEmpty()->current.joinToString("；") { "${it.support.kind.label}：已确认存在" }
@@ -192,7 +225,7 @@ class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig(
             else->"环境：当前未确认"
         }
         silenceReason=when {
-            current.any { !it.spoken && !it.heardByDetection }->"等待音频调度。"
+            current.any { it.notice?.let { n -> due(it, n) } == true }->"等待音频调度。"
             current.any { it.heardByDetection }->"同一区域已由目标提醒播报。"
             current.isNotEmpty()->"此目标已提醒过。"
             used.isNotEmpty() && supports.none {it.supported && it.kind in eligibleKinds}->"该类别提醒能力尚未验证。"
@@ -204,19 +237,39 @@ class SemanticEnvironmentEngine(val config: EnvironmentConfig=EnvironmentConfig(
     fun currentNotices(nowMs: Long): List<EnvironmentNotice> {
         expire(nowMs); return tracks.mapNotNull { it.notice?.takeIf { n->nowMs<n.validUntilMs } }
     }
+    private fun due(track: Track, notice: EnvironmentNotice): Boolean {
+        if (track.heardByDetection) return false
+        // All visible wall regions share one reminder. Only a new observation can renew it.
+        if (notice.kind == EnvironmentKind.WALL && config.wallRepeatMs > 0)
+            return notice.sourceMs - lastWallSource >= config.wallRepeatMs
+        return !track.spoken && recentlySpoken.none { (support, time) ->
+            overlap(support, track.support) >= .35f && notice.sourceMs - time < config.cooldownMs
+        }
+    }
     fun pending(nowMs: Long): List<EnvironmentNotice> {
         expire(nowMs)
-        return tracks.mapNotNull { t->t.notice?.takeIf { n-> !t.spoken && !t.heardByDetection && nowMs<n.validUntilMs &&
-            recentlySpoken.none { (s,time)->overlap(s,t.support)>=.35f && n.sourceMs-time<config.cooldownMs } } }
-            .sortedWith(compareBy<EnvironmentNotice> { when(it.kind) { EnvironmentKind.STAIRS,EnvironmentKind.STEP->0; EnvironmentKind.POLE->1; EnvironmentKind.RAILING->2; else->3 } }.thenBy { it.sourceMs })
+        return tracks.mapNotNull { t -> t.notice?.takeIf { nowMs < it.validUntilMs && due(t, it) } }
+            .sortedWith(compareBy<EnvironmentNotice> { when(it.kind) {
+                EnvironmentKind.STAIRS,EnvironmentKind.STEP -> 0
+                EnvironmentKind.WALL -> 1
+                EnvironmentKind.POLE -> 2
+                EnvironmentKind.RAILING -> 3
+                else -> 4
+            } }.thenBy { it.sourceMs })
+            .distinctBy { if (it.kind == EnvironmentKind.WALL && config.wallRepeatMs > 0) "wall" else it.id }
     }
     fun validIds(nowMs: Long): Set<String> = currentNotices(nowMs).map { it.id }.toSet()
-    fun playbackStarted(id: String) { tracks.find { it.id==id }?.let { it.spoken=true; recentlySpoken.add(it.support to it.last); silenceReason="此目标已提醒过。" } }
+    fun playbackStarted(id: String) { tracks.find { it.id==id }?.let {
+        it.spoken=true
+        if (it.support.kind == EnvironmentKind.WALL) lastWallSource = it.last
+        recentlySpoken.add(it.support to it.last)
+        silenceReason="此目标已提醒过。"
+    } }
     fun acknowledgedByDetection(id: String) { tracks.find { it.id==id }?.let {
         it.heardByDetection=true; recentlySpoken.add(it.support to it.last); silenceReason="同一区域已由目标提醒播报。"
     } }
     fun invalidate(nowMs: Long,reason: String) {
-        tracks.forEach { it.notice=null; it.count=0; it.first=lastSource }; supports=emptyList(); expire(nowMs); status=reason; silenceReason="感知结果已过期。"
+        tracks.forEach { it.clearConfirmation() }; supports=emptyList(); expire(nowMs); status=reason; silenceReason="感知结果已过期。"
     }
     private fun expire(nowMs: Long) {
         val removed=tracks.removeAll { nowMs-it.lastCapture>config.recoveryMs }

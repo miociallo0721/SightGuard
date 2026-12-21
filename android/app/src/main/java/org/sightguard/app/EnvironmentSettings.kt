@@ -20,7 +20,8 @@ fun loadEnvironmentConfig(context: Context): EnvironmentConfig {
         json.getJSONArray("automatic_kinds").let { a -> (0 until a.length()).map {EnvironmentKind.valueOf(a.getString(it))}.toSet() },
         json.optBoolean("furniture_family_confidence",false),json.optInt("preferred_semantic_input_size",256),
         json.optJSONObject("automatic_model_requirements")?.let { requirements -> requirements.keys().asSequence().associate {EnvironmentKind.valueOf(it) to requirements.getString(it)} } ?: emptyMap(),
-        json.optLong("resolution_fallback_age_ms",400),json.optInt("resolution_fallback_count",2),json.optInt("resolution_fallback_primary_slow",5))
+        json.optLong("resolution_fallback_age_ms",400),json.optInt("resolution_fallback_count",2),json.optInt("resolution_fallback_primary_slow",5),
+        wallRepeatMs = json.optLong("wall_repeat_ms", 0))
 }
 
 fun semanticSceneSignature(bitmap: Bitmap): FloatArray {
