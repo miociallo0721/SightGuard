@@ -53,14 +53,60 @@ internal data class SpeechRequest(
 
 internal data class SpeechQueueOffer(val accepted: Boolean, val replaced: SpeechRequest? = null)
 
+/** Shorten only known automatic prompts, keeping the original text for fixed audio and diagnostics. */
+internal fun SpeechRequest.ttsText(): String {
+    if (requireExactSpeech) return text
+    when (text) {
+        "感知已开启" -> return "感知开启"
+        "感知已停止" -> return "感知停止"
+        "感知暂时受限" -> return "感知受限"
+        "视觉感知暂时中断" -> return "感知中断"
+        "感知已恢复" -> return "感知恢复"
+    }
+    val side = when (direction) {
+        Direction.LEFT -> "左侧"
+        Direction.CENTER -> "前方"
+        Direction.RIGHT -> "右侧"
+        null -> return text
+    }
+    if (eventId?.startsWith("target:") == true) {
+        if (text == "${side}目标风险升高，请注意") return "${side}风险升高"
+        if (text == "${side}有多名行人") return "${side}多人"
+        if (!text.startsWith("${side}有")) return text
+        val name = text.removePrefix("${side}有")
+        if (name.length > 1 && name in Labels.detectionNames) return side + name
+    }
+    if (eventId?.startsWith("semantic:") == true) {
+        val kind = EnvironmentKind.entries.firstOrNull { environmentText(it, direction) == text } ?: return text
+        return when (kind) {
+            EnvironmentKind.STEP -> "${side}台阶，请注意"
+            EnvironmentKind.POLE -> "${side}杆柱"
+            else -> if (kind.label.length == 1) "${side}有${kind.label}" else side + kind.label
+        }
+    }
+    return text
+}
+
 internal object SpeechRequestRules {
+    fun commitsAlert(phase: SpeechPlaybackPhase, health: Boolean): Boolean =
+        phase == if (health) SpeechPlaybackPhase.ON_START else SpeechPlaybackPhase.COMPLETED
+
     fun isExpired(request: SpeechRequest, nowElapsedMs: Long): Boolean =
         nowElapsedMs >= request.validUntilElapsedMs
 
-    fun preempts(incoming: SpeechRequest, active: SpeechRequest): Boolean =
-        priority(incoming)>priority(active)
+    fun dependsOnScene(id: String): Boolean =
+        id.startsWith("target:") || id.startsWith("overview-") ||
+            id.startsWith("semantic:") || id.startsWith("local-space:")
+
+    fun preempts(incoming: SpeechRequest, active: SpeechRequest, started: Boolean = false): Boolean =
+        (!started || incoming.important) && priority(incoming) > priority(active)
+
+    fun isPriorityStructure(id: String?): Boolean = id != null && id.startsWith("semantic:") &&
+        (":WALL:" in id || ":STAIRS:" in id || ":STEP:" in id)
+
     fun priority(request: SpeechRequest): Int = when {
-        request.important -> 5
+        request.important -> 7
+        isPriorityStructure(request.eventId) -> if (":WALL:" in request.eventId.orEmpty()) 5 else 6
         request.eventId?.startsWith("semantic:")==true -> 3
         request.eventId?.startsWith("overview-")==true -> 2
         request.eventId?.startsWith("research:")==true -> 2
@@ -220,8 +266,19 @@ class SpeechController(
 
     val isReady: Boolean
         get() = gate.canSpeak || (fallbackMode && gate.canUseFallback && !gate.isMuted)
+    // The observer is posted asynchronously. Query the player for the actual start boundary.
+    internal val playingEventId: String?
+        get() = if (activePlaybackStarted) activeRequest?.eventId else null
+    internal fun canScheduleStructure(id: String): Boolean {
+        if (!isReady || !SpeechRequestRules.isPriorityStructure(id)) return false
+        val waiting = requestQueue.peek() ?: return true
+        return SpeechRequestRules.isExpired(waiting, SystemClock.elapsedRealtime()) ||
+            (!waiting.important && !SpeechRequestRules.isPriorityStructure(waiting.eventId))
+    }
     val canQueueOrdinaryAlert: Boolean
-        get() = isReady && requestQueue.peek() == null
+        get() = isReady && requestQueue.peek()?.let {
+            it.eventId?.startsWith("status-") == true || SpeechRequestRules.isExpired(it, SystemClock.elapsedRealtime())
+        } != false
     val isOfflineTtsReady: Boolean
         get() = gate.canSpeak && tts != null && !fallbackMode
     val canSpeakDynamic: Boolean
@@ -276,6 +333,24 @@ class SpeechController(
         abandonAudioFocus()
     }
 
+    /** Inspect the waiting slot first so cancelling preparation cannot promote another obsolete item. */
+    internal fun cancelMatching(reason: String, includeStarted: Boolean = false, matches: (String) -> Boolean): Set<String> {
+        checkMainThread()
+        val cancelled = mutableSetOf<String>()
+        requestQueue.peek()?.eventId?.takeIf(matches)?.let {
+            cancelled.add(it)
+            cancelQueued(reason)
+        }
+        if (includeStarted || !activePlaybackStarted) {
+            activeRequest?.eventId?.takeIf(matches)?.let {
+                cancelled.add(it)
+                cancelCurrent(reason, keepAudioFocus = true)
+                startNextQueuedRequest()
+            }
+        }
+        return cancelled
+    }
+
     /** Cancel only obsolete semantic requests; preserve YOLO/system speech. */
     fun cancelSemanticExcept(validIds: Set<String>, reason: String) {
         checkMainThread()
@@ -325,15 +400,15 @@ class SpeechController(
         val current = activeRequest
         if (current == null) return startRequest(request)
 
-        if (SpeechRequestRules.preempts(request, current)) {
-            cancelCurrent("preempted_by_important", keepAudioFocus = true)
+        if (SpeechRequestRules.preempts(request, current, activePlaybackStarted)) {
+            cancelCurrent(if (request.important) "preempted_by_important" else "preempted_by_priority", keepAudioFocus = true)
             return startRequest(request)
         }
 
         val queueOffer = requestQueue.offer(request)
         if (!queueOffer.accepted) return suppress(request, "waiting_slot_full")
         queueOffer.replaced?.let { replaced ->
-            record(SpeechPlaybackPhase.CANCELLED, replaced, detail = "replaced_by_important")
+            record(SpeechPlaybackPhase.CANCELLED, replaced, detail = if (request.important) "replaced_by_important" else "replaced_by_priority")
         }
         record(SpeechPlaybackPhase.ACCEPTED, request, detail = "queued")
         return true
@@ -864,12 +939,13 @@ class SpeechController(
         }
         val id = "sg-${gate.generation}-${++sequence}-${UUID.randomUUID()}"
         activeUtteranceId = id
-        activeText = request.text
+        val spokenText = request.ttsText()
+        activeText = spokenText
         if (isStopAnnouncement) stopUtteranceId = id
         val parameters = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_PAN, DirectionalAudio.mix(request.direction, directionalAudioConfig).ttsPan)
         }
-        val result = engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, parameters, id)
+        val result = engine.speak(spokenText, TextToSpeech.QUEUE_FLUSH, parameters, id)
         if (result != TextToSpeech.SUCCESS) {
             fallbackMode = true
             onStatus(if (request.requireExactSpeech) "离线动态语音播放失败，请查看环境概览文本" else "离线中文TTS播放失败，使用固定本地提示音")

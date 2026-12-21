@@ -75,6 +75,14 @@ class AccessibleHomeInstrumentedTest {
             click("描述周围")
             click("停止感知");assertFalse(state(activity).getBoolean("running"));assertTrue(state(activity).getBoolean("explicitStop"))
             click("设置");assertTrue(state(activity).getBoolean("settingsPanel"))
+            val settings = nodes(instrumentation.uiAutomation.rootInActiveWindow)
+            val label = settings.first { it.text?.toString() == "打开应用自动感知" }
+            val toggle = generateSequence(label) { it.parent }.first { it.isCheckable }
+            assertTrue("Switch must retain its accessible name and action", toggle.isClickable)
+            assertTrue("Switch must expose the saved on state", toggle.isChecked)
+            val target = Rect()
+            toggle.getBoundsInScreen(target)
+            assertTrue("Switch row must be reachable", target.height() >= 48 * context.resources.displayMetrics.density)
             click("开发者工具");assertTrue(state(activity).getBoolean("developerPanel"))
             click("返回画面");SystemClock.sleep(700);assertFalse(state(activity).getBoolean("running"))
             instrumentation.runOnMainSync {activity.recreate()};instrumentation.waitForIdleSync()

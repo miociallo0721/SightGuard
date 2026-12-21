@@ -24,7 +24,7 @@ data class SpatialInput(val values: FloatArray, val resizedWidth: Int, val resiz
 
 /** Real ADE20K semantics only. Own CPU session and thread; never enters risk scoring. */
 class SpatialDetector(context: Context, private val intraOpThreads: Int = 1, val inputSize: Int=256) : AutoCloseable {
-    private val contract=SegFormerModels.contract(inputSize)
+    private val contract=SegFormerModels.packaged(context, inputSize)
     val modelSha: String=contract.sha256
     private val outputSize=contract.outputSize
     private val outputPixels=outputSize*outputSize

@@ -14,7 +14,8 @@ class VisionStage(context: Context, private val source: String) : AutoCloseable 
     private var engine = newEngine()
     private val relevance = RiskRelevance()
     private var frameIndex = 0
-    val presenter = AlertPresenter()
+    // Ordinary cooldown starts at completion. Allow another distinct object sooner.
+    val presenter = AlertPresenter(PresentationConfig(cooldownMs = 1500))
     private fun newEngine() = AssessmentEngine(RiskConfig().let { it.copy(
         association = it.association.copy(recoveryWindowMs = 2500.0),
         alerts = it.alerts.copy(maxAlertsPerFrame = 8),

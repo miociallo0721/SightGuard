@@ -16,6 +16,12 @@
 
 320 分辨率和 `metric_research/` 下的米制模型是独立研究资产。米制研究默认关闭，不是墙面存在提示的前置条件。缺少 384 模型会限制新增家具自动提醒的资格，不能把降级包标成能力完全相同的包。
 
+### 本地 Debug 包
+
+如需单独打包本地导出版本，将五个 ONNX 文件放在 `android/app/src/debug/assets/`，并在同一目录准备与导出文件对应的 `model_manifest.json`、`yoloe_model_manifest.json` 和 `debug_segformer.json`。后者的 `onnx_sha256` 对象以 256 和 384 两个模型的完整文件名为键，以对应的 64 位小写十六进制 SHA-256 为值。深度模型沿用主目录的 `depth_manifest.json`。
+
+Debug 构建优先使用这些同名资源。未提供本地覆盖时使用主目录的参考契约，Release 不读取 Debug 资源。权重及本地生成的覆盖清单不随 Git 分发。应用仍会校验模型文件，仅通过结构检查的 SegFormer 不能获得参考模型限定的部分家具自动提醒和局部空间候选资格。
+
 ## 重建步骤
 
 导出依赖固定在 [requirements-model-export.txt](../../android/requirements-model-export.txt)，建议创建独立 Python 3.12 环境，避免改变桌面端锁文件：
